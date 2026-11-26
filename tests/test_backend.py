@@ -632,5 +632,84 @@ class Repeat(OwnerWait):
         self.assertEqual([f"w{r['seq']}.{n}" for n in (1, 2, 3, 4)], [i for _, i in got])
 
 
+class Snapshot(Journal):
+    """The check folds only the journal after a kept copy of the core's state file, not the whole journal (26.11: a
+    check folded 62 MB on every result, past CHECK_TIMEOUT on a loaded Mac, and the notices were lost)."""
+
+    def save(self):
+        """hubd writes the state file: the state folded up to the last event."""
+        from core import journal, reducer
+        journal.save_state(STATE, reducer.fold(reducer.empty(), journal.read(main.JOURNAL)))
+
+    def full(self, seq):
+        from core import journal, reducer
+        return reducer.fold(reducer.empty(), [e for e in journal.read(main.JOURNAL) if e["seq"] <= seq])
+
+    def folded(self, seq):
+        """main.state_at(seq) and how many events it folded."""
+        from core import reducer
+        with mock.patch.object(reducer, "fold", wraps=reducer.fold) as fold:
+            st = main.state_at(seq)
+        return st, sum(len(c.args[1]) for c in fold.call_args_list)
+
+    def ahead_of_a_result(self):
+        """A copy kept at the broken task, then a result, and the state file already further on."""
+        self.broken_task()
+        self.save()
+        self.tail.step(now=self.ts)   # the process keeps a copy of the state file
+        r = self.result(REPORT)
+        self.ev("turn.started", "analyst", {}, src="hook")
+        self.save()   # the state file is ahead of the result
+        return r
+
+    def same(self, st, seq):
+        """st is the whole journal folded up to seq, as the core loads a state (reducer.loaded fills what it derives)."""
+        from core import reducer
+        def loaded(state):
+            return json.dumps(reducer.loaded(json.loads(json.dumps({**reducer.empty(), **state}, default=str))),
+                              sort_keys=True, default=str)
+        self.assertEqual(seq, st["seq"])
+        self.assertEqual(loaded(self.full(seq)), loaded(st))
+
+    def test_a_state_file_ahead_folds_only_the_tail_after_a_kept_copy(self):
+        r = self.ahead_of_a_result()
+        st, n = self.folded(r["seq"])
+        self.same(st, r["seq"])
+        self.assertLessEqual(n, 2)   # the result's turn, not the journal from its start
+        self.run_tail()
+        self.assertEqual([f"r{r['seq']}"], [g["data"]["id"] for g in self.spooled()])
+
+    def test_without_a_copy_the_whole_journal_is_folded(self):
+        self.broken_task()
+        r = self.result(REPORT)
+        self.save()
+        self.ev("turn.started", "analyst", {}, src="hook")
+        self.save()
+        st, n = self.folded(r["seq"])
+        self.same(st, r["seq"])
+        self.assertEqual(r["seq"], n)
+
+    def test_a_copy_of_another_journal_is_not_used(self):
+        r = self.ahead_of_a_result()
+        for path in glob.glob(os.path.join(STATE, "quiet-unread", "snaps", "*.json")):
+            with open(path, encoding="utf-8") as f:
+                snap = json.load(f)
+            os.remove(path)   # a link: the live file stays as it is
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({**snap, "head": "0000000000000000"}, f)   # saved over the start of a rotated journal
+        st, n = self.folded(r["seq"])
+        self.same(st, r["seq"])
+        self.assertEqual(r["seq"], n)
+
+    def test_only_the_copies_a_check_can_still_need_are_kept(self):
+        for _ in range(4):
+            self.ev("turn.started", "analyst", {}, src="hook")
+            self.save()
+            self.tail.step(now=self.ts)
+        kept = sorted(int(os.path.basename(p)[:-5]) for p in
+                      glob.glob(os.path.join(STATE, "quiet-unread", "snaps", "*.json")))
+        self.assertEqual([self.seq - 1, self.seq], kept)   # the newest at or before the read seq, and what is newer
+
+
 if __name__ == "__main__":
     unittest.main()

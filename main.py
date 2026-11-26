@@ -7,8 +7,10 @@ Telegram bot does not send it: the owner sees it only on the page. This process 
 
 How: it reads the tail of journal.jsonl (raw lines; only `turn.result` lines are parsed). A result that can matter (no
 error, at least MIN_TEXT characters, not a pass-on "—" or a conveyor counter, not the hub) is checked in a child process
-against the core's state at exactly that event (journal.state_at; when the state file is already further on, the journal
-is folded up to it): the session counted it to the owner (owner_out) but not as his reply (owner_reply), no task of his
+against the core's state at exactly that event (journal.state_at from the newest copy of the core's state file at or
+before it: the state file is written every 50 events and is often further on by then, so this process keeps its last
+copies in <state>/quiet-unread/snaps, hard links, free; without one the whole journal is folded up to it): the session
+counted it to the owner (owner_out) but not as his reply (owner_reply), no task of his
 took it as its reply (replied_seq: the bot sends that one itself), and either a task of his on that session is `stopped`
 since at most WINDOW before it, or the session closed a task of his itself in this turn before the result (closed_early:
 the core ties no reply to a closed task), or the turn is a later one of a chain he began with his own words to this session on the
@@ -35,7 +37,7 @@ Out: owner.notify {id: r<seq> | w<seq> | w<seq>.<n>, title, text, session, push:
 twice: the sent ids live in <state>/quiet-unread/state.json, written after the spool. The first start begins at the journal's end
 (history is not replayed). `python3 main.py --dry [hours]` prints what the current journal would have sent, sends nothing.
 """
-import datetime, json, os, re, subprocess, sys, time
+import datetime, json, os, re, shutil, subprocess, sys, time
 
 KEY = os.environ.get("HUB_EXTENSION") or "quiet-unread"   # hub.json extensions key: <account>:quiet-unread from the market
 NAME = KEY.split(":")[-1]
@@ -49,6 +51,9 @@ SETTLE = 3.0          # a result is checked once the core's verdict on it (the n
 KEEP = 200            # sent ids kept against repeats
 HEAD = 300            # characters of a late result's first line and of the owner's word on its plaque
 CHECK_TIMEOUT = 120   # the child gives up: the result is logged, not sent
+LIVE = os.path.join(STATE, "state.json")   # the core's state file (journal.save_state)
+SNAPS = os.path.join(HOME, "snaps")       # copies of it: <seq>.json
+SNAPS_MAX = 8         # copies kept at most, however far behind a check is
 SEQ = re.compile(rb'^\{"seq":([0-9]+),')
 PASS_ON = re.compile(r"^\s*[—–-](\s|$)")   # "—" and "— Done 3 of 5": nothing to read (main.js PASS_ON)
 COUNTER = re.compile(r"^\s*(готово|done)\s+\d+\s+(из|of)\s+\d+\b[^\n]*$", re.I)   # a bare conveyor counter line
@@ -307,13 +312,79 @@ def next_work(ts):
     return ts
 
 
+def head_seq(path):
+    """The seq a state file (or a copy) is saved at, from its first bytes: None - no such file."""
+    try:
+        with open(path, "rb") as f:
+            head = SEQ.match(f.read(40))
+    except OSError:
+        return None
+    return int(head[1]) if head else None
+
+
+def copies():
+    """The kept copies of the state file: [(seq, path)], oldest first."""
+    try:
+        names = os.listdir(SNAPS)
+    except OSError:
+        return []
+    return sorted((int(n[:-5]), os.path.join(SNAPS, n)) for n in names if n[:-5].isdigit() and n.endswith(".json"))
+
+
+def keep_copy(floor):
+    """The parent: a new state file of the core is kept as a copy (a hard link: hubd replaces the file, the old one lives
+    on under the link; a copy where links do not work). Kept: the newest copy at or before floor (the oldest seq a check
+    can still ask for) and all newer ones, at most SNAPS_MAX."""
+    seq = head_seq(LIVE)
+    have = copies()
+    if seq is not None and seq not in {s for s, _ in have}:
+        os.makedirs(SNAPS, exist_ok=True)
+        tmp = os.path.join(SNAPS, "new.tmp")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        try:
+            os.link(LIVE, tmp)
+        except OSError:
+            shutil.copyfile(LIVE, tmp)
+        seq = head_seq(tmp)   # hubd may have replaced the file between the two reads
+        if seq is None:
+            os.remove(tmp)
+        else:
+            os.replace(tmp, os.path.join(SNAPS, "%d.json" % seq))
+        have = copies()
+    keep = ([c for c in have if c[0] <= floor][-1:] + [c for c in have if c[0] > floor])[-SNAPS_MAX:]
+    for _, path in set(have) - set(keep):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def state_at(seq):
-    """The core's state right after event seq: the state file plus the journal up to seq; the state file is already
-    further on (it is written every 50 events) or does not join — the whole journal folded up to seq. None: not found."""
-    from core import journal, reducer
-    st = journal.state_at(STATE, seq)
-    if isinstance(st, dict):
-        return st
+    """The core's state right after event seq: the newest state file at or before seq (the live one, else a kept copy)
+    plus the journal after it up to seq; none such or none that joins the journal (a copy from before a rotation) — the
+    whole journal folded up to seq. None: not found."""
+    from core import journal
+    found = [c for c in copies() + [(head_seq(LIVE), LIVE)] if c[0] is not None and c[0] <= seq]
+    for _, path in sorted(found, reverse=True):
+        try:
+            with open(path, encoding="utf-8") as f:
+                snap = json.loads(f.read())   # read whole and closed first: Windows refuses hubd the replace while it is open
+        except (OSError, ValueError):
+            continue
+        st = journal.state_at(STATE, seq, snap=snap)
+        if isinstance(st, dict):
+            return st
+        if st is not journal.AHEAD:
+            break   # not of this journal: an older copy is not either
+    return fold_all(seq)
+
+
+def fold_all(seq):
+    """The whole journal folded up to seq."""
+    from core import reducer
     events = []
     with open(JOURNAL, "rb") as f:
         for line in f:
@@ -398,7 +469,7 @@ class Tail:
             mine.setdefault(key, [])   # a state saved by an older version lacks the newer list
         mine.setdefault("pinged_at", {})   # {session: ts of its last ping}
         mine.setdefault("nag", {})   # {wid: {seq, session, kins, mark, title, what, n, due, at}} open repeats
-        self.pending = []  # [(event, seen at)] results waiting for the core's verdict
+        self.pending = []  # [(event, seen at, offset)] results waiting for the core's verdict
         self.dry = [] if dry else None   # a dry run: [(ts, kind, data)] of what would go out; nothing is sent or saved
 
     def _send(self, notice, now):
@@ -446,6 +517,11 @@ class Tail:
         """One read: new results queue up, settled ones (the core's verdict line is written, or SETTLE passed) are
         checked and sent; due repeats are checked and sent. The notices sent."""
         now = time.time() if now is None else now
+        if self.dry is None:
+            try:
+                keep_copy(min([p[0]["seq"] for p in self.pending] + [self.mine.get("seq") or 0]))
+            except OSError as e:   # a check without a copy folds the whole journal: slower, not lost
+                log("copy failed:", repr(e)[:300])
         return self.feed(self.lines(), now)
 
     def feed(self, items, now):
