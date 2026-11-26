@@ -10,7 +10,8 @@ error, at least MIN_TEXT characters, not a pass-on "—" or a conveyor counter, 
 against the core's state at exactly that event (journal.state_at; when the state file is already further on, the journal
 is folded up to it): the session counted it to the owner (owner_out) but not as his reply (owner_reply), no task of his
 took it as its reply (replied_seq: the bot sends that one itself), and either a task of his on that session is `stopped`
-since at most WINDOW before it, or the turn is a later one of a chain he began with his own words to this session on the
+since at most WINDOW before it, or the session closed a task of his itself in this turn before the result (closed_early:
+the core ties no reply to a closed task), or the turn is a later one of a chain he began with his own words to this session on the
 page (page_talk: the bot keeps such a chain on the page as his own talk, though only his direct reply is read there). The child keeps the core's state (hundreds of MB) out of this long-lived process.
 
 A result to the owner while its session waits for him pings him (waiting): a `hub wait` of that session, still on at the
@@ -107,10 +108,22 @@ def important(st, ev):
     broke = [d for d in tasks if d.get("session") == name and d.get("for") and d.get("state") == "stopped"
              and (_seq(d.get("id")) or seq) < seq and isinstance(d.get("since"), (int, float))
              and 0 <= ev["ts"] - d["since"] <= WINDOW]
+    broke += closed_early(tasks, name, sess, seq, ev["ts"])
     if not broke:
         return None
     d = max(broke, key=lambda d: d["since"])
     return notice(name, seq, text, d.get("words"))
+
+
+def closed_early(tasks, name, sess, seq, ts):
+    """The owner's tasks of this session it closed itself (`hub task done`) in this turn, before its result: the core ties
+    no reply to a closed task (reply None, no replied_seq), so the bot sends the result nowhere, though it answers his
+    word (a word from Telegram to the hub, passed on to this session)."""
+    return [d for d in tasks if d.get("session") == name and d.get("for") and not d.get("for_session")
+            and d.get("state") == "done" and not d.get("reply") and not d.get("replied_seq")
+            and (_seq(d.get("id")) or seq) < seq and isinstance(d.get("since"), (int, float))
+            and 0 <= ts - d["since"] <= WINDOW
+            and (sess.get("turn_marker") == d.get("message") or (d.get("root") and sess.get("turn_root") == d["root"]))]
 
 
 def late(st, ev):

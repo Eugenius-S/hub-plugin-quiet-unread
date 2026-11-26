@@ -262,6 +262,51 @@ class Replay(Journal):
         self.run_tail()
         self.assertEqual([], self.spooled())   # he is on the page: his reply and helper's result are not sent
 
+    def hubs_task(self):
+        """The owner speaks to the hub from Telegram; the hub passes his word on to analyst as his task (as on 26.11)."""
+        for name, kind in (("hub-core", "hub"), ("analyst", "work")):
+            self.ev("session.requested", name, {"cwd": TMP, "kind": kind, "role": "agent", "channel": "cli", "owner": True})
+            self.ev("session.started", name, {"session_id": name}, src="hook")
+        m = self.ev("message.received", None, {"text": "what of my edits is live?", "channel": "telegram", "owner": True})
+        d = self.ev("delegation.created", None, {"session": "analyst", "for": f"m{m['seq']}", "for_session": None,
+                                                 "context": "check the edits", "channel": "session", "owner": False,
+                                                 "sender": "hub-core"})
+        self.ev("turn.started", "analyst", {"marker": f"m{d['seq']}"}, src="hook")
+        return d
+
+    def test_a_result_after_the_session_closed_his_task_goes_to_telegram(self):
+        """26.11: the session closed his task itself (`hub task done`) and then answered: the core ties no reply to a
+        closed task, the bot sends it nowhere, he asked from Telegram and got nothing."""
+        d = self.hubs_task()
+        self.ev("task.noted", f"d{d['seq']}", {"text": "checked", "channel": "session", "owner": False,
+                                               "sender": "analyst"}, src="session", after=20)
+        self.ev("delegation.done", f"d{d['seq']}", {"channel": "session", "owner": False, "sender": "analyst"},
+                src="session")
+        r = self.ev("turn.result", "analyst", {"text": REPORT, "subtype": "success", "is_error": False}, src="host",
+                    after=7)
+        st = main.state_at(r["seq"])
+        task, sess = st["delegations"][f"d{d['seq']}"], st["sessions"]["analyst"]
+        self.assertEqual(("done", None, None), (task["state"], task.get("reply"), task.get("replied_seq")))
+        self.assertEqual(r["seq"], sess.get("owner_out"))
+        self.assertNotEqual(r["seq"], sess.get("owner_reply"))   # the core does not send it
+        self.run_tail()
+        self.assertEqual([{"id": f"r{r['seq']}", "title": "analyst · what of my edits is live?", "text": REPORT,
+                           "session": "analyst", "push": False}], [s["data"] for s in self.spooled()])
+        self.assertEqual([(r["seq"], None)], [(p["seq"], p["at"]) for p in self.posted()])   # the plaque, once
+        self.tail.mine.update(offset=0, seq=0)   # a reread: no second notice, no second plaque
+        self.run_tail()
+        self.assertEqual((1, 1), (len(self.spooled()), len(self.posted())))
+
+    def test_a_result_his_task_took_as_its_reply_is_left_to_the_bot(self):
+        d = self.hubs_task()
+        r = self.ev("turn.result", "analyst", {"text": REPORT, "subtype": "success", "is_error": False}, src="host",
+                    after=20)
+        self.ev("delegation.done", f"d{d['seq']}", {"channel": "session", "owner": False, "sender": "analyst"},
+                src="session")
+        self.assertEqual(r["seq"], main.state_at(r["seq"])["delegations"][f"d{d['seq']}"].get("replied_seq"))
+        self.run_tail()
+        self.assertEqual([], self.spooled())
+
 
 WAIT = "владелец: посмотреть тестовую сцену перед генерацией"
 SHOWN = "Тестовая сцена готова, посмотри ролик, прежде чем запускать генерацию.\nФайл: test-v1.mp4"
