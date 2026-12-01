@@ -24,16 +24,29 @@ like any other, with nothing that says he is needed: one notice "👀 Waits for 
 his task's reply): the notice carries what the session waits for; it did not: the notice is the result itself, instead
 of r<seq>. On the page the result stays "new" until he is in its chat (a "wait" post, main.js).
 
-A ping he leaves unanswered comes again (nag): every EVERY of a work day (10:00-19:00, Russian work calendar of hub-sync,
-<state>/workcal-<year>.json; without it Saturday and Sunday are off), at most REPEATS times, a new notice
-w<seq>.<n> "<session>: <what it waits for>" (the same id would only edit the old message). An evening or a day off keeps
-the repeat to 10:00 of the next work day. It stops on his answer to that session, read from the journal lines: his message
-to it (the page, Telegram, a reply to its post there), his word passed to it (`--for`, a task), his reaction to its post,
-his answer to its card; and when the wait is over, checked in a child against the core's state: its `hub wait` removed
-(`hub wait done`), the watchdog's mark dropped (a new turn), the session gone. A new ping of the session takes the place of
-its open repeats.
+A result the core counted to the owner (owner_out) with a line "Нужно от тебя: …" / "Needs from you: …" (NEED; "nothing"
+after it does not count) waits for him the same way when the session has no `hub wait` for him: "👀 Waits for you: <that
+line>". It is over when he answers that session or a later result of it comes without such a line. A result on another
+session's task (for_session) does not ping: that session reads it, not he.
 
-Out: owner.notify {id: r<seq> | w<seq> | w<seq>.<n>, title, text, session, push: false} through the spool. The same id is never sent
+A ping he leaves unanswered comes again (nag): every EVERY of a work day (10:00-19:00, Russian work calendar of hub-sync,
+<state>/workcal-<year>.json; without it Saturday and Sunday are off), with no cap, until he answers (q1075429). An evening
+or a day off keeps the repeat to 10:00 of the next work day. It stops on his answer to that session, read from the journal
+lines: his message to it (the page, Telegram, a reply to its post there), his word passed to it (`--for`, a task), his
+reaction to its post, his answer to its card; and when the wait is over, checked in a child against the core's state: its
+`hub wait` removed (`hub wait done`), the watchdog's mark dropped (a new turn), a need line not in the newest result, the
+session gone. A new ping of the session takes the place of its open repeats.
+
+Open cards (owner.questions) are repeated too: the core reminds of a card itself (owner.due: 30 min, 3 h, the next
+morning, then never), so a card gets a repeat EVERY after the latest of its card, the core's reminder (timer.fired q:…)
+and the plugin's last repeat, never within SLACK of the core's next one. All that is due at once goes in one notice: a
+single wait as w<seq>.<n>, a single card as c<time>, several as all<time> "👀 Waiting for you: N" with a line each.
+The cards are looked up in the same child round as the waits, every CARD_POLL while any may be open.
+
+The open waits go to the plugin's channel as {"kind": "waits", "open": [{session, what, seq}]} whenever they change: the
+page marks each waiting session's row "waits for you: <what>" (main.js, slot sidebar.session).
+
+Out: owner.notify {id: r<seq> | w<seq> | w<seq>.<n> | c<time> | all<time>, title, text, session, push: false} through the spool. The same id is never sent
 twice: the sent ids live in <state>/quiet-unread/state.json, written after the spool. The first start begins at the journal's end
 (history is not replayed). `python3 main.py --dry [hours]` prints what the current journal would have sent, sends nothing.
 """
@@ -61,16 +74,24 @@ COUNTER = re.compile(r"^\s*(готово|done)\s+\d+\s+(из|of)\s+\d+\b[^\n]*$"
 # but not "… потом владельцу": that one waits for another session first
 OWNER_WAIT = re.compile(r"^\s*(владел|owner\b)|отмашк", re.I)
 LOOK = {"en": "👀 Waits for you: ", "ru": "👀 Ждёт тебя: "}
+MANY = {"en": "👀 Waiting for you: {n}", "ru": "👀 Ждут тебя: {n}"}   # one repeat for all that wait
+CARD = {"en": "card", "ru": "карточка"}
 TITLE = 150           # characters of the first line in the title of a ping
 AGAIN = 15 * 60       # a watchdog's mark does not ping a session pinged this recently (a new hub wait still does)
-EVERY = 2 * 3600      # an unanswered ping comes again this often, in work hours
-REPEATS = 4           # times it comes again, at most
+EVERY = 30 * 60       # an unanswered ping comes again this often, in work hours, until he answers (q1075429)
+SLACK = EVERY // 2    # a card is not repeated this close to a reminder of the core's own
+CARD_POLL = 600       # open cards are looked up this often while there are any
 WORK = (10, 19)       # the work hours of a work day, local time
 RETRY = 600           # a repeat whose check failed is tried again this much later
 FORGET = 7 * 86400    # an open repeat is dropped this long after its ping
 ZONE = None           # the clock of work hours: the machine's local time (tests set UTC)
+# "Нужно от тебя: …" / "Needs from you: …" at the start of a line, bold or a list item or a quote too
+NEED = re.compile(r"^[ \t]*(?:[>*•-][ \t]*)*(?:\*\*|__|\*|_)?[ \t]*(?:нужно от тебя|needs? from you)[ \t]*"
+                  r"(?:\*\*|__|\*|_)?[ \t]*:[ \t]*(?:\*\*|__|\*|_)?(.*)$", re.I | re.M)
+NOTHING = re.compile(r"^(?:ничего|nothing|none|нет|no|[—–-]+)\W*$", re.I)
 ANSWERS = (b'"message.received"', b'"message.reacted"', b'"permission.answered"', b'"delegation.created"')
-WANTED = (b'"turn.result"', b'"core.rejected"', b'"watch.needs_owner"') + ANSWERS   # the journal lines parsed
+CARDS = (b'"timer.fired","entity":"q:', b'"permission.requested"')   # a core's reminder of a card; a new card
+WANTED = (b'"turn.result"', b'"core.rejected"', b'"watch.needs_owner"') + ANSWERS + CARDS   # the journal lines parsed
 CHECKED = (b'"turn.result"', b'"watch.needs_owner"')                      # the lines checked in a child
 
 
@@ -192,12 +213,46 @@ def owner_waits(st, name):
 
 def look(st):
     """ "👀 Waits for you: " in the owner's language."""
+    return LOOK[lang(st)]
+
+
+def lang(st):
+    """The owner's language, of those the plugin speaks: "en" or "ru"."""
     try:
         from core import i18n
-        lang = i18n.state_lang(st)
+        got = i18n.state_lang(st)
     except Exception:   # noqa: BLE001 — an older core without languages: English
-        lang = None
-    return LOOK.get(lang) or LOOK["en"]
+        got = None
+    return got if got in LOOK else "en"
+
+
+def plain(line):
+    """A line without markdown marks and list bullets, spaces collapsed."""
+    line = re.sub(r"\*\*|__|`+|~~", "", line)
+    line = re.sub(r"^[ \t]*(?:[>*•-]|\d+[.)])[ \t]+", "", line)
+    return " ".join(line.split()).strip(" *_")
+
+
+def need_line(text):
+    """What a result says it needs from the owner: the rest of its line "Нужно от тебя: …" (or the next line, when the
+    rest is empty: a list under it), None when there is no such line or it needs nothing."""
+    m = NEED.search(text or "")
+    if not m:
+        return None
+    what = plain(m[1])
+    if not what:
+        what = next((plain(line) for line in text[m.end():].splitlines() if plain(line)), "")
+    return None if not what or NOTHING.match(what) else what
+
+
+def others_task(st, sess):
+    """Whether the session's turn is on another session's task (for_session): what it needs then is that session's."""
+    msg = (st.get("messages") or {}).get(sess.get("turn_marker") or "")
+    if msg and (msg.get("from_owner") or msg.get("re")):
+        return False
+    did = (msg.get("task") or msg.get("for_delegation") or msg.get("delegation") or msg.get("about") if msg
+           else sess.get("delegation") or sess.get("last_task"))
+    return bool(((st.get("delegations") or {}).get(did or "") or {}).get("for_session"))
 
 
 def _ping(st, name, seq, head, text):
@@ -215,15 +270,23 @@ def waiting(st, ev):
     sess = (st.get("sessions") or {}).get(name) or {}
     if sess.get("kind") == "hub" or sess.get("owner_out") != seq or (sess.get("merged") or {}).get("seq") == seq:
         return None
-    waits = owner_waits(st, name)
-    if not waits:
-        return None
-    what = "; ".join(dict.fromkeys(waits.values()))
     sent = sess.get("owner_reply") == seq or any(d.get("replied_seq") == seq and d.get("for")
                                                   for d in (st.get("delegations") or {}).values())
     head = text.splitlines()[0].strip()
-    return {"notice": _ping(st, name, seq, head, what if sent else text), "waits": sorted(waits),
-            "turn": f"{name}:{sess.get('turn_seq')}", "what": what,
+    waits = owner_waits(st, name)
+    need = None if others_task(st, sess) else need_line(text)
+    if not waits and not need:
+        return None
+    hub = "; ".join(dict.fromkeys(waits.values()))
+    if need:
+        # its own kin beside the `hub wait`s: a hub wait pinged once already does not keep a new need line quiet
+        waits = {**waits, f"need:{name}:{need[:HEAD]}": need}
+        notice = _ping(st, name, seq, need, (hub or head) if sent else text)   # the title names what is needed
+    else:
+        notice = _ping(st, name, seq, head, hub if sent else text)
+    what = need or hub
+    return {"notice": notice, "waits": sorted(waits), "need": bool(need), "turn": f"{name}:{sess.get('turn_seq')}",
+            "what": what, "hub": hub,
             "post": {"kind": "wait", "seq": seq, "session": name, "at": None, "head": head[:HEAD], "words": what[:HEAD]}}
 
 
@@ -259,15 +322,19 @@ def marked(st, ev):
 
 def still(st, nag):
     """Whether the wait of an open repeat is still on in state st: its session is there, its `hub wait`s are not removed
-    (a wait whose checks are done still waits), or - a watchdog's mark - the very mark is still on the session."""
+    (a wait whose checks are done still waits), or - a watchdog's mark - the very mark is still on the session, or - a need
+    line - its result is still the session's last one to him."""
     from core import schedule
     sess = (st.get("sessions") or {}).get(nag["session"]) or {}
     if not sess or sess.get("state") == "removed":
         return False
     if not nag.get("kins"):
         return (sess.get("attention") or {}).get("since") == nag.get("mark")
+    if nag.get("need") and sess.get("owner_out") == nag["seq"]:
+        return True
+    kins = [k for k in nag["kins"] if not k.startswith("need:")]
     jobs = [job for jid, job in (st.get("schedule") or {}).items()
-            if isinstance(job, dict) and schedule.kin(jid) in nag["kins"]]
+            if isinstance(job, dict) and schedule.kin(jid) in kins]
     return bool(jobs) and not any(job.get("state") == "removed" for job in jobs)
 
 
@@ -395,14 +462,99 @@ def fold_all(seq):
     return st if st.get("seq") == seq else None
 
 
-def checked_still(seq, nag):
-    """The child: whether the wait of repeat nag is still on right after event seq (None: no state)."""
+def cards(st, now):
+    """The owner's open cards (questions, tool requests) as the core keeps them: [{qid, session, since, text, core_next}],
+    core_next - when the core's own next reminder of it is due (None: all three sent). None while he is away: the core
+    keeps them for his return."""
+    from core import owner
+    o = st.get("owner") or {}
+    if not o or o.get("state") == "away":
+        return []
+    loud = owner.loud_questions(st)
+    got = []
+    for qid, name, since, text in owner.questions(st, now):
+        line = next((plain(x) for x in str(text or "").splitlines() if plain(x)), "")
+        got.append({"qid": qid, "session": name, "since": since, "text": line[:120],
+                    "core_next": owner.due(o, qid, since, qid in loud)})
+    return got
+
+
+def rounded(st, query):
+    """A round of repeats in state st: {still: {wid: whether its wait is on}, cards: [...] or None, lang}. query:
+    {nags: {wid: nag}, cards: whether to look up the cards, now}."""
+    return {"still": {wid: still(st, nag) for wid, nag in (query.get("nags") or {}).items()},
+            "cards": cards(st, query.get("now") or time.time()) if query.get("cards") else None, "lang": lang(st)}
+
+
+def round_(seq, query):
+    """The child: rounded() right after event seq (None: no state)."""
     st = state_at(seq)
-    return None if not st else still(st, nag)
+    return rounded(st, query) if st else None
+
+
+def judge(st, ev):
+    """{notice, late, wait, out} for result ev, {wait} for a watchdog's mark; out - the core counted the result to the
+    owner (a later result without a need line ends the wait of an earlier one)."""
+    if ev["type"] == "watch.needs_owner":
+        return {"wait": marked(st, ev)}
+    sess = (st.get("sessions") or {}).get(ev.get("entity")) or {}
+    return {"notice": important(st, ev), "late": late(st, ev), "wait": waiting(st, ev),
+            "out": sess.get("kind") != "hub" and sess.get("owner_out") == ev["seq"]}
+
+
+class Folder:
+    """A dry run's checks in this process: the core's state folded forward along the journal (a child per check
+    folds from the newest kept copy, and a dry run over hours is older than all of them)."""
+
+    def __init__(self):
+        self.st = self.f = self.ahead = None
+
+    def _next(self):
+        """The next event of the journal, or None."""
+        ev, self.ahead = self.ahead, None
+        for line in self.f if ev is None else ():
+            if line.strip() and line.endswith(b"\n"):
+                ev = json.loads(line)
+                break
+        if ev is not None:
+            for line in self.f:
+                if line.strip() and line.endswith(b"\n"):
+                    self.ahead = json.loads(line)
+                    break
+        return ev
+
+    def at(self, seq):
+        from core import reducer
+        if self.st is None or self.st.get("seq", 0) > seq:
+            if self.f:
+                self.f.close()
+            self.st, self.ahead = state_at(seq), None
+            if not self.st:
+                return None
+            self.f = open(JOURNAL, "rb")
+            for line in self.f:
+                head = SEQ.match(line)
+                if head and int(head[1]) >= self.st["seq"]:
+                    self.ahead = json.loads(line) if int(head[1]) > self.st["seq"] else None
+                    break
+        while self.st["seq"] < seq:
+            ev = self._next()
+            if ev is None:
+                return None
+            if ev["seq"] <= self.st["seq"]:
+                continue
+            nxt = self.ahead or {}
+            known = ("rejected" if nxt.get("type") == "core.rejected" and (nxt.get("data") or {}).get("of") == ev["seq"]
+                     else "accepted")
+            if ev["type"] == "core.snapshot" and (ev.get("data") or {}).get("state"):
+                self.st = reducer.restore(ev)
+            else:
+                self.st, _, _ = reducer.reduce(self.st, ev, known)
+        return self.st if self.st["seq"] == seq else None
 
 
 def check(seq):
-    """The child: {notice, late, wait} for result seq of the journal, {wait} for a watchdog's mark, or None."""
+    """The child: judge() of event seq of the journal, or None."""
     ev = None
     with open(JOURNAL, "rb") as f:
         for line in f:
@@ -411,20 +563,17 @@ def check(seq):
     if not ev:
         return None
     st = state_at(seq)
-    if not st:
-        return None
-    if ev["type"] == "watch.needs_owner":
-        return {"wait": marked(st, ev)}
-    return {"notice": important(st, ev), "late": late(st, ev), "wait": waiting(st, ev)}
+    return judge(st, ev) if st else None
 
 
-def ask_child(seq, nag=None):
-    """Run the check in a child process: the core's state stays out of this one. ({notice, late} or None, error or None);
-    with nag: whether its wait is still on."""
-    args = ["--still", str(seq), json.dumps(nag)] if nag else ["--check", str(seq)]
+def ask_child(seq, query=None):
+    """Run a check in a child process: the core's state stays out of this one. (judge() or None, error or None); with
+    query: round_()."""
+    args = ["--round", str(seq)] if query is not None else ["--check", str(seq)]
     try:
         out = subprocess.run([sys.executable, os.path.abspath(__file__), *args], capture_output=True,
-                             timeout=CHECK_TIMEOUT, env=os.environ.copy())
+                             input=json.dumps(query).encode() if query is not None else None, timeout=CHECK_TIMEOUT,
+                             env={**os.environ, "PYTHONIOENCODING": "utf-8"})   # a Windows console code page has no 👀
     except subprocess.TimeoutExpired:
         return None, "timeout"
     if out.returncode:
@@ -468,9 +617,27 @@ class Tail:
         for key in ("sent", "posted", "waited", "pinged"):
             mine.setdefault(key, [])   # a state saved by an older version lacks the newer list
         mine.setdefault("pinged_at", {})   # {session: ts of its last ping}
-        mine.setdefault("nag", {})   # {wid: {seq, session, kins, mark, title, what, n, due, at}} open repeats
+        mine.setdefault("nag", {})   # {wid: {seq, session, kins, need, mark, title, what, n, due, at}} open repeats
+        mine.setdefault("cards", True)   # whether open cards may be there: looked up in each round while so
+        mine.setdefault("cards_due", 0)   # when to look them up next with no repeat due
+        mine.setdefault("card_at", {})   # {qid: ts the plugin last named the card}
+        mine.setdefault("core_at", {})   # {qid: ts of the core's last reminder of it}
+        mine.setdefault("shown", [])   # the open waits last posted for the session rows
         self.pending = []  # [(event, seen at, offset)] results waiting for the core's verdict
         self.dry = [] if dry else None   # a dry run: [(ts, kind, data)] of what would go out; nothing is sent or saved
+        self.folder = Folder() if dry else None   # a dry run checks in this process
+
+    def _check(self, ev):
+        if self.folder is None:
+            return ask_child(ev["seq"])
+        st = self.folder.at(ev["seq"])
+        return (judge(st, ev) if st else None), None
+
+    def _round(self, seq, query):
+        if self.folder is None:
+            return ask_child(seq, query)
+        st = self.folder.at(seq)
+        return (rounded(st, query) if st else None), None
 
     def _send(self, notice, now):
         if self.dry is None:
@@ -537,6 +704,10 @@ class Tail:
                 self.pending = [p for p in self.pending if p[0]["seq"] != of]
             elif e and (e["type"] == "watch.needs_owner" or maybe(e) is not None):
                 self.pending.append((e, now, at))
+            elif e and e["type"] == "timer.fired" and str(e.get("entity") or "").startswith("q:"):
+                self.mine["core_at"] = {**self.mine["core_at"], e["entity"]: e.get("ts") or now}   # the core reminded
+            elif e and e["type"] == "permission.requested":
+                self.mine.update(cards=True, cards_due=0)   # a new card: look it up in the next round
             self.mine["seq"] = last = seq
         sent = []
         while self.pending and (self.pending[0][0]["seq"] < last or now - self.pending[0][1] >= SETTLE):
@@ -544,12 +715,18 @@ class Tail:
             nid, pid, wid = f"r{ev['seq']}", f"p{ev['seq']}", f"w{ev['seq']}"
             if {nid, wid} & set(self.mine["sent"]) and {pid, wid} & set(self.mine["posted"]):
                 continue
-            got, err = ask_child(ev["seq"])
+            got, err = self._check(ev)
             if err:
                 log("check", ev["seq"], "failed:", err)
                 continue
             notice, lt, wt = (got or {}).get("notice"), (got or {}).get("late"), (got or {}).get("wait")
             name, at_ts = ev.get("entity"), ev.get("ts") or now
+            if (got or {}).get("out") and not (wt and wt.get("need")):
+                self._unneed(name)   # a new result to him without the need line: what the last one needed is over
+            elif wt and wt.get("need") and all(k in self.mine["waited"] for k in wt["waits"]):
+                # the same need line again: the open repeat goes on under the new result, with no new ping
+                self.mine["nag"] = {k: {**v, "seq": ev["seq"]} if v["session"] == name and v.get("need") else v
+                                    for k, v in self.mine["nag"].items()}
             if wt and (any(k not in self.mine["waited"] for k in wt["waits"]) if wt["waits"]
                        else wt["turn"] not in self.mine["pinged"]
                        and at_ts - self.mine["pinged_at"].get(name, 0) >= AGAIN):
@@ -560,9 +737,10 @@ class Tail:
                     sent.append(wt["notice"])
                     log("pinged", wid, ev.get("entity"))
                     nags = {k: v for k, v in self.mine["nag"].items() if v["session"] != name}   # it takes their place
-                    nags[wid] = {"seq": ev["seq"], "session": name, "kins": wt["waits"], "mark": wt.get("mark"),
-                                 "title": wt["notice"]["title"], "what": wt.get("what") or "", "n": 0,
-                                 "due": next_work(now + EVERY), "at": now}
+                    nags[wid] = {"seq": ev["seq"], "session": name, "kins": wt["waits"], "need": bool(wt.get("need")),
+                                 "mark": wt.get("mark"), "title": wt["notice"]["title"], "what": wt.get("what") or "",
+                                 "hub": wt.get("hub") or "",
+                                 "n": 0, "due": next_work(now + EVERY), "at": now}
                     self.mine["nag"] = nags
                 self.mine["waited"] = (self.mine["waited"] + [k for k in wt["waits"] if k not in self.mine["waited"]])[-KEEP:]
                 self.mine["pinged"] = (self.mine["pinged"] + [wt["turn"]])[-KEEP:]
@@ -580,6 +758,7 @@ class Tail:
                 self.mine["posted"] = (self.mine["posted"] + [pid])[-KEEP:]
                 log("posted", pid, ev.get("entity"), "->", lt["at"] or "*")
         sent += self.nag(heard, now)
+        self._show(now)
         if self.dry is not None:
             return sent
         if self.mine != before:
@@ -589,36 +768,100 @@ class Tail:
         return sent
 
 
+    def _unneed(self, name):
+        """The need line of session name is over: its repeat closes, the same line later pings anew; a repeat that also
+        stands for a `hub wait` of the session goes on as that wait's."""
+        nags = {}
+        for k, v in self.mine["nag"].items():
+            if v["session"] == name and v.get("need"):
+                v = {**v, "need": False, "kins": [i for i in v["kins"] if not i.startswith("need:")],
+                     "what": v.get("hub") or v["what"]}
+                if not v["kins"]:
+                    continue
+            nags[k] = v
+        self.mine["nag"] = nags
+        self.mine["waited"] = [k for k in self.mine["waited"] if not k.startswith(f"need:{name}:")]
+
+    def _show(self, now):
+        """The open waits into the plugin's channel when they change: the page marks the session rows (main.js)."""
+        shown = [{"session": v["session"], "what": v["what"][:HEAD], "seq": v["seq"]}
+                 for _, v in sorted(self.mine["nag"].items(), key=lambda kv: kv[1]["seq"])]
+        if shown != self.mine["shown"]:
+            self._post({"kind": "waits", "open": shown}, now)
+            self.mine["shown"] = shown
+
     def nag(self, heard, now):
-        """Close the repeats he answered (heard: [(seq, session)]) or that are old, check and send the due ones."""
+        """Close the repeats he answered (heard: [(seq, session)]) or that are old; once a repeat or a look at the cards
+        is due, one round: check in a child which waits are still on and which cards are open, and send what is due in
+        one notice - a single one in its own form, several as a list."""
+        for _, s in heard:
+            self.mine["waited"] = [k for k in self.mine["waited"] if not k.startswith(f"need:{s}:")]
         nags = {k: v for k, v in self.mine["nag"].items()
                 if now - v["at"] < FORGET and not any(s == v["session"] and seq > v["seq"] for seq, s in heard)}
-        sent = []
-        for wid, v in sorted(nags.items(), key=lambda kv: kv[1]["due"]):
-            if v["due"] > now or self.pending:
-                continue   # not yet; or a result read is not checked yet: it may take the place of this one
-            on, err = ask_child(self.mine["seq"], v)
-            if err or on is None:
-                log("repeat", wid, "check failed:", err or "no state")
-                nags[wid] = {**v, "due": now + RETRY}
-                continue
-            if not on:
-                log("repeat", wid, "over")
-                del nags[wid]
-                continue
-            n = v["n"] + 1
-            notice = {"id": f"{wid}.{n}", "title": v["title"], "text": f"{v['session']}: {v['what']}",
-                      "session": v["session"], "push": False}
-            self._send(notice, now)
-            sent.append(notice)
-            log("repeated", notice["id"], v["session"])
-            if n >= REPEATS:
-                del nags[wid]
-            else:
-                nags[wid] = {**v, "n": n, "due": next_work(now + EVERY)}
-        if nags != self.mine["nag"]:
+        self.mine["nag"] = nags
+        poll = self.mine["cards"] and self.mine["cards_due"] <= now
+        if self.pending or not (poll or any(v["due"] <= now for v in nags.values())):
+            return []   # nothing due; or a result read is not checked yet: it may take the place of a repeat
+        soon = {k: v for k, v in nags.items() if v["due"] <= now + SLACK}   # due ones take along those due soon
+        got, err = self._round(self.mine["seq"], {"nags": soon, "cards": self.mine["cards"], "now": now})
+        if err or got is None:
+            log("round failed:", err or "no state")
+            self.mine["nag"] = {k: {**v, "due": now + RETRY} if k in soon and v["due"] <= now else v
+                                for k, v in nags.items()}
+            self.mine["cards_due"] = now + RETRY
+            return []
+        for k in soon:
+            if not got["still"].get(k):
+                log("repeat", k, "over")
+                del nags[k]
+        items = [("nag", k, v) for k, v in sorted(nags.items(), key=lambda kv: kv[1]["seq"]) if k in soon]
+        if got.get("cards") is not None:
+            items += self._cards(got["cards"], now)
+            self.mine["cards_due"] = next_work(now + CARD_POLL)
+        lg = got.get("lang") if got.get("lang") in LOOK else "en"
+        if not any(v["due"] <= now if kind == "nag" else v["due"] for kind, _, v in items):
             self.mine["nag"] = nags
-        return sent
+            return []   # only some due soon: they wait for their own time
+        if len(items) == 1:
+            kind, k, v = items[0]
+            if kind == "nag":
+                notice = {"id": f"{k}.{v['n'] + 1}", "title": v["title"], "text": f"{v['session']}: {v['what']}",
+                          "session": v["session"], "push": False}
+            else:
+                what = f"{CARD[lg]}: {v['text']}"
+                notice = {"id": f"c{int(now)}", "title": LOOK[lg] + what, "text": what, "session": v["session"],
+                          "push": False}
+        else:
+            lines = [f"{i}) `{v['session']}`: " + (v["what"] if kind == "nag" else f"{CARD[lg]}: {v['text']}")
+                     for i, (kind, _, v) in enumerate(items, 1)]
+            notice = {"id": f"all{int(now)}", "title": MANY[lg].format(n=len(items)), "text": "\n".join(lines),
+                      "push": False}
+        self._send(notice, now)
+        log("repeated", notice["id"], ", ".join(v["session"] for _, _, v in items))
+        for kind, k, v in items:
+            if kind == "nag":
+                nags[k] = {**v, "n": v["n"] + 1, "due": next_work(now + EVERY)}
+            else:
+                self.mine["card_at"] = {**self.mine["card_at"], k: now}
+        self.mine["nag"] = nags
+        return [notice]
+
+    def _cards(self, found, now):
+        """The open cards of a round that may come again now: [("card", qid, {session, text, due})], due - it is its
+        time (else it is due within SLACK and goes along). Not one the core itself reminds of within SLACK."""
+        self.mine["cards"] = bool(found)
+        open_ = {c["qid"] for c in found}
+        self.mine["card_at"] = {k: v for k, v in self.mine["card_at"].items() if k in open_}
+        self.mine["core_at"] = {k: v for k, v in self.mine["core_at"].items() if k in open_}
+        got = []
+        for c in found if next_work(now) <= now else ():   # an evening, a day off: cards wait for the morning too
+            nxt = c.get("core_next")
+            if nxt is not None and now - EVERY < nxt < now + SLACK:
+                continue   # the core's own reminder is near (or just due: hubd is writing it)
+            at = max(c["since"], self.mine["card_at"].get(c["qid"], 0), self.mine["core_at"].get(c["qid"], 0)) + EVERY
+            if at <= now + SLACK:
+                got.append(("card", c["qid"], {"session": c["session"], "text": c["text"], "due": at <= now}))
+        return got
 
 
 def start():
@@ -655,14 +898,20 @@ def dry(hours, now=None):
     while clock < now:
         clock = min(now, clock + 600)
         tail.feed([], clock)
-    by = {}
+    by, hourly = {}, {}
     for ts, kind, data in tail.dry:
         what = data["id"] if kind == "notice" else "post " + data["kind"]
-        print(time.strftime("%d.%m %H:%M", time.localtime(ts)), data["session"], what,
-              (data.get("title") or data.get("head") or "")[:100], flush=True)
-        if kind == "notice" and "." in data["id"]:
-            by[data["session"]] = by.get(data["session"], 0) + 1
+        who = data.get("session") or ("-" if kind == "notice" else ",".join(w["session"] for w in data.get("open", [])))
+        print(time.strftime("%d.%m %H:%M", time.localtime(ts)), who, what,
+              (data.get("title") or data.get("head") or "")[:160]
+              + (" | " + data["text"].replace("\n", " | ")[:300] if what.startswith("all") else ""), flush=True)
+        if kind == "notice":
+            hour = time.strftime("%d.%m %H", time.localtime(ts))
+            hourly[hour] = hourly.get(hour, 0) + 1
+            if "." in data["id"] or not data.get("session"):
+                by[who] = by.get(who, 0) + 1
     print("lines", len(items), "repeats", sum(by.values()), json.dumps(by, ensure_ascii=False))
+    print("telegram by hour", json.dumps(hourly, ensure_ascii=False))
     for wid, v in tail.mine["nag"].items():
         print("open", wid, v["session"], "sent", v["n"], "next", time.strftime("%d.%m %H:%M", time.localtime(v["due"])),
               v["what"][:100])
@@ -670,10 +919,10 @@ def dry(hours, now=None):
 
 def main(argv):
     if argv[:1] == ["--check"]:
-        print(json.dumps(check(int(argv[1])), ensure_ascii=False))
+        print(json.dumps(check(int(argv[1]))))   # ASCII: whatever the console's code page
         return
-    if argv[:1] == ["--still"]:
-        print(json.dumps(checked_still(int(argv[1]), json.loads(argv[2]))))
+    if argv[:1] == ["--round"]:
+        print(json.dumps(round_(int(argv[1]), json.loads(sys.stdin.buffer.read() or b"{}"))))
         return
     if argv[:1] == ["--dry"]:
         return dry(float(argv[1]) if argv[1:] else 24)

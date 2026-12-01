@@ -24,6 +24,7 @@ export const STR = {
     wait: "👀 {session} waits for you: {head}",
     late_open: "Open the chat of {session}",
     late_close: "Hide",
+    waits_tag: "waits for you: {what}",
   },
   ru: {
     title: "Тихое «непрочитано»",
@@ -37,6 +38,7 @@ export const STR = {
     wait: "👀 {session} ждёт тебя: {head}",
     late_open: "Открыть чат {session}",
     late_close: "Скрыть",
+    waits_tag: "ждёт тебя: {what}",
   },
 };
 // the language is read at the moment of use, not at module load
@@ -190,7 +192,42 @@ export function drawLate(root, rows, t, { open, hide }) {
     return row;
   }));
 }
-const LATE_CSS = `.qu-late{display:flex;align-items:center;gap:6px;margin:0 0 6px;padding:6px 8px 6px 10px;border-radius:10px;
+// What waits for the owner (main.py, kind "waits": a need line in a result to him, a hub wait for him): each post is the whole
+// open list, the newest one counts. The session's row in the list gets a red mark "waits for you: <what>" until it is over.
+export const WAITS_DAYS = 8;      // main.py drops a wait after 7 days: an older list is a stopped plugin's leftover
+export const WAITS_SHORT = 40;    // characters of "what" on the mark; the whole line is its tooltip
+export function waitList({ now = () => Date.now() } = {}) {
+  let top = -1, ts = 0, open = new Map();   // session -> what
+  return {
+    add(rows) {
+      for (const r of rows || []) {
+        const n = Number(String(r.id).slice(1));
+        if (!(n > top)) continue;
+        let d;
+        try { d = JSON.parse(r.text); } catch { continue; }
+        if (d?.kind !== "waits" || !Array.isArray(d.open)) continue;
+        top = n;
+        ts = r.ts || 0;
+        open = new Map(d.open.filter((w) => typeof w?.session === "string" && w.session)
+          .map((w) => [w.session, String(w.what || "").trim()]));
+      }
+    },
+    what(name) { return ts >= now() / 1000 - WAITS_DAYS * 86400 ? open.get(name) : undefined; },
+  };
+}
+export function drawWait(root, what, t) {
+  root.hidden = what == null;
+  if (what == null) { root.replaceChildren(); return; }
+  const tag = root.ownerDocument.createElement("span");
+  tag.className = "qu-wait";
+  const short = what.length > WAITS_SHORT ? what.slice(0, WAITS_SHORT - 1).trimEnd() + "…" : what;
+  tag.textContent = t("waits_tag", { what: short });
+  tag.title = t("waits_tag", { what });
+  root.replaceChildren(tag);
+}
+const LATE_CSS = `.qu-wait{display:inline-block;max-width:16em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;
+font-size:11px;font-weight:600;padding:1px 6px;border-radius:9999px;background:var(--destructive,#dc2626);color:var(--on-solid,#fff)}
+.qu-late{display:flex;align-items:center;gap:6px;margin:0 0 6px;padding:6px 8px 6px 10px;border-radius:10px;
 background:color-mix(in srgb,var(--accent,#3b82f6) 12%,transparent);border:1px solid color-mix(in srgb,var(--accent,#3b82f6) 35%,transparent);font-size:13px}
 .qu-late-go{flex:1;min-width:0;text-align:left;background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;
 overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -240,6 +277,7 @@ export default function register(hub, deps) {
   // hub there is none — the plaques are repainted here (a read of the channel, a seen one)
   let slot = null;   // {root, here} of the last render
   const late = lateResults({ ...env, changed: () => { env.changed?.(); paint(); } });
+  const waits = waitList(env);
   const acts = {
     open: (r) => { late.visit(r.session); location.hash = `#/s/${encodeURIComponent(r.session)}`; },
     hide: (r) => late.hide(r.id),
@@ -263,7 +301,7 @@ export default function register(hub, deps) {
     // is the same object until the core sends it again
     if (typeof s.core_seen !== "number") s.core_seen = s.seen;
     s.seen = p.seen({ ...s, seen: s.core_seen });
-    return late.pending(s.name) || unread(s, loud, snap);
+    return late.pending(s.name) || waits.what(s.name) != null || unread(s, loud, snap);
   });
   if (typeof hub.addSlot !== "function" || typeof hub.feed !== "function") return;
   // the channel is read when the snapshot names a newer post (snap.feeds), one read at a time
@@ -275,12 +313,21 @@ export default function register(hub, deps) {
     reading = true;
     hub.feed(have).then((rows) => {
       late.add(rows);
+      waits.add(rows);
       for (const r of rows || []) have = Math.max(have, Number(String(r.id).slice(1)) || 0);
       have = Math.max(have, top);
       hub.redraw?.();
       paint();
     }).catch(() => { /* the next snapshot retries */ }).finally(() => { reading = false; });
   };
+  // the list redraws its rows on hub.redraw after a read of the channel: the marks follow it
+  hub.addSlot("sidebar.session", {
+    id: "waits",
+    render(root, snap, ctx) {
+      drawWait(root, ctx?.session?.name ? waits.what(ctx.session.name) : undefined, t);
+      pull(snap);
+    },
+  });
   hub.addSlot("session.composer", {
     id: "late",
     order: -10,

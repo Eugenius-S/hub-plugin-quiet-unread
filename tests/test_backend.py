@@ -354,13 +354,17 @@ class OwnerWait(Journal):
                          self.notices())
         self.assertEqual([{"kind": "wait", "seq": r["seq"], "session": "analyst", "at": None,
                            "head": "Тестовая сцена готова, посмотри ролик, прежде чем запускать генерацию.",
-                           "words": WAIT}], self.posted())
+                           "words": WAIT}], self.plaques())
         # a reread, a restart: no second ping
         self.tail.mine.update(offset=0, seq=0)
         self.run_tail()
         main.start().step(now=self.ts + 20)
         self.assertEqual(1, len(self.spooled()))
-        self.assertEqual(1, len(self.posted()))
+        self.assertEqual(1, len(self.plaques()))
+
+    def plaques(self):
+        """The posts of the channel but the list of open waits (kind "waits", the session rows' marks)."""
+        return [p for p in self.posted() if p["kind"] != "waits"]
 
     def test_the_owners_language_names_the_ping(self):
         self.owner_task()
@@ -459,7 +463,7 @@ class OwnerWait(Journal):
         self.assertEqual([], self.spooled())
         self.assertEqual([], self.posted())
 
-    def others_task(self, wait=False):
+    def others_task(self, wait=False, text=None):
         """The case of 20.11 18:51 (journal 923208-923245): a writer gives a line of the interface to the session that
         asked for it (its task, --for-session); the watchdog marks the result as waiting for the owner: the mark."""
         self.ev("session.requested", "analyst", {"cwd": TMP, "kind": "work", "role": "agent", "channel": "cli", "owner": True})
@@ -477,7 +481,10 @@ class OwnerWait(Journal):
             self.wait()
         self.ev("turn.started", "analyst", {"marker": f"m{d['seq']}"}, src="hook")
         self.assertEqual("builder", main.state_at(self.seq)["delegations"][f"d{d['seq']}"]["for_session"])
-        self.answer("«Хаб не отвечает: нажми «Вернуть в очередь» выше»\nКнопку называю прямо, чтобы подсказка вела к ней.")
+        r = self.answer(text or "«Хаб не отвечает: нажми «Вернуть в очередь» выше»\nКнопку называю прямо, чтобы подсказка "
+                        "вела к ней.")
+        if text:
+            return r
         w = self.watch("Нажмите кнопку «Вернуть в очередь» выше.")
         self.assertIn("attention", main.state_at(w["seq"])["sessions"]["analyst"])   # the core took the mark
         return w
@@ -522,12 +529,67 @@ class OwnerWait(Journal):
         self.assertEqual([], self.spooled())
 
 
-WED = 1_799_836_200.0   # Wed 13.01.2027 10:30 UTC: a work day, the tests' clock is UTC
+NEED = "Сцена собрана, черновик ролика лежит рядом с проектом.\n\n**Нужно от тебя:** «да» на полный рендер"
+NEEDED = "«да» на полный рендер"
+
+
+class NeedLine(OwnerWait):
+    """A result to the owner with a line "Нужно от тебя: …" waits for him as a `hub wait` for him does (the owner on
+    01.12, m1074493: "important notices wait for me, and I do not see that they wait"; a direction session wrote such lines)."""
+
+    def test_a_need_line_in_a_result_to_him_pings_him(self):
+        self.owner_task()
+        r = self.answer(NEED)
+        self.run_tail()
+        # the bot sent the reply of his task itself: the ping names what is needed, under the result's first line
+        self.assertEqual([{"id": f"w{r['seq']}", "title": "👀 Waits for you: " + NEEDED,
+                           "text": "Сцена собрана, черновик ролика лежит рядом с проектом.", "session": "analyst",
+                           "push": False}], self.notices())
+        self.assertEqual("wait", self.plaques()[0]["kind"])
+        self.assertEqual(NEEDED, self.plaques()[0]["words"])
+
+    def test_the_forms_of_the_need_line(self):
+        for text, want in (("Готово.\nНужно от тебя: выбрать вариант", "выбрать вариант"),
+                           ("Готово.\n**Нужно от тебя:** выбрать вариант", "выбрать вариант"),
+                           ("Готово.\n- **Нужно от тебя**: выбрать `v2` или v3.", "выбрать v2 или v3."),
+                           ("Готово.\n> нужно от тебя: ок на выкат", "ок на выкат"),
+                           ("Done.\nNeeds from you: pick one of the three", "pick one of the three"),
+                           ("Done.\n__Need from you:__ a yes", "a yes"),
+                           ("Готово.\nНужно от тебя:\n- посмотреть ролик\n- выбрать музыку", "посмотреть ролик"),
+                           ("Готово.\nНужно от тебя: ничего", None),
+                           ("Готово.\nНужно от тебя: —", None),
+                           ("Готово, тут нужно от тебя: ничего не ждём", None),
+                           ("Готово, ничего не нужно.", None)):
+            self.assertEqual(want, main.need_line(text), text)
+
+    def test_a_result_with_nothing_needed_is_not_pinged(self):
+        self.owner_task()
+        self.answer("Ролик собран и отправлен коллеге.\nНужно от тебя: ничего")
+        self.run_tail()
+        self.assertEqual([], self.spooled())
+
+    def test_a_need_line_on_another_sessions_task_does_not_ping(self):
+        """As the watchdog's mark (20.11, m923575): a turn on another session's task is not his."""
+        r = self.others_task(text="Строка готова: «Нажми „Вернуть в очередь“».\nНужно от тебя: выбрать формулировку")
+        self.assertIsNone(main.check(r["seq"])["wait"])
+        self.run_tail()
+        self.assertEqual([], self.spooled())
+
+    def test_the_owners_language_names_the_need_ping(self):
+        self.owner_task()
+        r = self.answer(NEED)
+        with mock.patch("core.i18n.state_lang", return_value="ru"):
+            got = main.check(r["seq"])
+        self.assertEqual("👀 Ждёт тебя: " + NEEDED, got["wait"]["notice"]["title"])
+
+
+WED =1_799_836_200.0   # Wed 13.01.2027 10:30 UTC: a work day, the tests' clock is UTC
 
 
 class Repeat(OwnerWait):
-    """A ping stays open while the owner says nothing: it comes again every 2 hours of a work day, 10:00-19:00, up to 4
-    times; his word to the session, a reaction, a card answer, `hub wait done` or a mark dropped by a new turn end it."""
+    """A ping stays open while the owner says nothing: it comes again every 30 minutes of a work day, 10:00-19:00, with no
+    cap (the owner on 01.12, q1075429; it was every 2 hours, up to 4 times); his word to the session, a reaction, a card
+    answer, `hub wait done`, a mark dropped by a new turn or a new result without the need line end it."""
 
     def setUp(self):
         super().setUp()
@@ -556,11 +618,18 @@ class Repeat(OwnerWait):
         self.ts = t
         return got
 
-    def test_a_silent_owner_is_pinged_again_every_two_hours_up_to_four_times(self):
+    def test_a_silent_owner_is_pinged_again_every_thirty_minutes_with_no_cap(self):
+        """Replaces "every two hours, up to four times" (0.9.3-0.9.6): the owner chose every 30 minutes until he answers
+        (01.12, q1075429)."""
         r = self.pinged()
         w = f"w{r['seq']}"
-        self.assertEqual([("Wed 12:40", w + ".1"), ("Wed 14:40", w + ".2"), ("Wed 16:40", w + ".3"),
-                          ("Wed 18:40", w + ".4")], self.clock(48))
+        got = self.clock(30)
+        wed = ["11:10", "11:40", "12:10", "12:40", "13:10", "13:40", "14:10", "14:40", "15:10", "15:40", "16:10", "16:40",
+               "17:10", "17:40", "18:10", "18:40"]
+        thu = ["10:00", "10:30", "11:00", "11:30", "12:00", "12:30", "13:00", "13:30", "14:00", "14:30", "15:00", "15:30",
+               "16:00", "16:30"]
+        want = ["Wed " + h for h in wed] + ["Thu " + h for h in thu]
+        self.assertEqual([(t, f"{w}.{n}") for n, t in enumerate(want, 1)], got)
         again = self.notices()[1]
         self.assertEqual((self.notices()[0]["title"], "analyst: " + WAIT, "analyst", False),
                          (again["title"], again["text"], again["session"], again["push"]))
@@ -569,8 +638,10 @@ class Repeat(OwnerWait):
         self.ts = WED + 2 * 86400 + 7 * 3600   # Fri 17:30
         r = self.pinged()
         w = f"w{r['seq']}"
-        self.assertEqual([("Tue 10:00", w + ".1"), ("Tue 12:00", w + ".2"), ("Tue 14:00", w + ".3"),
-                          ("Tue 16:00", w + ".4")], self.clock(5 * 24))
+        got = self.clock(4 * 24 + 1)
+        self.assertEqual([("Fri 18:10", w + ".1"), ("Fri 18:40", w + ".2"), ("Tue 10:00", w + ".3"),
+                          ("Tue 10:30", w + ".4")], got[:4])
+        self.assertEqual({"Fri", "Tue"}, {t.split()[0] for t, _ in got})   # Sat, Sun and the Monday holiday are off
 
     def test_his_word_to_the_session_stops_the_pings(self):
         self.pinged()
@@ -592,7 +663,7 @@ class Repeat(OwnerWait):
 
     def test_wait_done_stops_the_pings(self):
         r = self.pinged()
-        self.assertEqual([("Wed 12:40", f"w{r['seq']}.1")], self.clock(2.5))
+        self.assertEqual([("Wed 11:10", f"w{r['seq']}.1")], self.clock(0.7))
         for n in (1, 2):
             self.ev("schedule.remove_requested", f"analyst-wait-ab12-{n}",
                     {"channel": "session", "owner": False, "sender": "analyst"}, src="session", after=60)
@@ -602,7 +673,7 @@ class Repeat(OwnerWait):
         self.pinged()
         self.ev("message.received", None, {"to": "hub", "text": "что нового?", "channel": "telegram", "owner": True},
                 after=600)
-        self.assertEqual(4, len(self.clock(48)))
+        self.assertEqual(6, len(self.clock(3)))
 
     def test_a_mark_pings_again_until_a_new_turn_drops_it(self):
         self.owner_task()
@@ -612,7 +683,7 @@ class Repeat(OwnerWait):
         w = self.watch()
         self.run_tail()
         self.assertEqual(f"w{w['seq']}", self.notices()[-1]["id"])
-        self.assertEqual([("Wed 12:56", f"w{w['seq']}.1")], self.clock(2.5))
+        self.assertEqual([("Wed 11:26", f"w{w['seq']}.1")], self.clock(0.7))
         self.ev("turn.started", "analyst", {}, src="hook", after=60)
         self.answer("Сделал без тебя, ничего не нужно.")   # the mark is gone with the new turn
         self.assertEqual([], self.clock(48))
@@ -620,7 +691,7 @@ class Repeat(OwnerWait):
     def test_a_restart_keeps_the_pings_going(self):
         r = self.pinged()
         self.tail = main.start()
-        self.assertEqual(f"w{r['seq']}.1", self.clock(2.5)[0][1])
+        self.assertEqual(f"w{r['seq']}.1", self.clock(1)[0][1])
 
     def test_a_new_wait_takes_the_place_of_the_old_one(self):
         self.pinged()
@@ -628,8 +699,139 @@ class Repeat(OwnerWait):
         self.wait("владелец: выбрать один из трёх вариантов", label="cd34")
         r = self.answer("Сделал три варианта сцены, выбери один.")
         self.run_tail()
-        got = self.clock(48)
-        self.assertEqual([f"w{r['seq']}.{n}" for n in (1, 2, 3, 4)], [i for _, i in got])
+        got = self.clock(3)
+        self.assertEqual([f"w{r['seq']}.{n}" for n in range(1, 6)], [i for _, i in got])
+
+    def test_a_need_line_waits_until_a_result_without_it(self):
+        self.owner_task()
+        r = self.answer(NEED)
+        self.run_tail()
+        self.assertEqual([("Wed 11:10", f"w{r['seq']}.1")], self.clock(0.7))
+        self.assertEqual("analyst: " + NEEDED, self.notices()[-1]["text"])
+        self.ev("turn.started", "analyst", {}, src="hook", after=60)
+        r2 = self.answer("Полный рендер запустил сам, ролик пришлю, как будет готов.")
+        self.assertEqual(r2["seq"], main.state_at(r2["seq"])["sessions"]["analyst"]["owner_out"])   # a result to him
+        self.assertEqual([], self.clock(48))
+
+    def test_the_same_need_line_in_the_next_result_keeps_waiting_with_no_new_ping(self):
+        self.owner_task()
+        r = self.answer(NEED)
+        self.run_tail()
+        self.ev("turn.started", "analyst", {}, src="hook", after=60)
+        self.answer("Поправил свет в черновике.\nНужно от тебя: «да» на полный рендер")
+        got = self.clock(1)
+        self.assertEqual([f"w{r['seq']}", f"w{r['seq']}.1", f"w{r['seq']}.2"], [n["id"] for n in self.notices()], got)
+
+    def test_a_need_line_pings_though_its_hub_wait_was_pinged_already(self):
+        """01.12 replay: a direction session held a `hub wait` for him all day, pinged once in the morning; he talked to it, and
+        each new result asked him "«да» на полный рендер" again - none pinged, the wait counted as pinged already."""
+        r = self.pinged()
+        m = self.ev("message.received", None, {"to": "analyst", "text": "покажи черновик", "channel": "telegram",
+                                               "owner": True}, after=600)
+        self.ev("turn.started", "analyst", {"marker": f"m{m['seq']}"}, src="hook", after=60)
+        r2 = self.answer(NEED)
+        self.run_tail()
+        self.assertEqual([f"w{r['seq']}", f"w{r2['seq']}"], [n["id"] for n in self.notices()])
+        self.assertEqual("👀 Ждёт тебя: " + NEEDED, self.notices()[-1]["title"])   # his Russian word: the hub's language
+        self.assertEqual(f"w{r2['seq']}.1", self.clock(0.7)[0][1])
+
+    def test_a_result_without_the_need_line_leaves_the_hub_wait_repeating(self):
+        r = self.pinged()
+        self.ev("turn.started", "analyst", {}, src="hook", after=60)
+        r2 = self.answer(NEED)
+        self.run_tail()
+        self.assertEqual(f"w{r2['seq']}", self.notices()[-1]["id"])
+        self.ev("turn.started", "analyst", {}, src="hook", after=60)
+        self.answer("Поправил свет в черновике, жду тебя по-прежнему.")   # its `hub wait` for him is still on
+        got = self.clock(1)
+        self.assertEqual([f"w{r2['seq']}.1", f"w{r2['seq']}.2"], [i for _, i in got])
+        self.assertEqual("analyst: " + WAIT, self.notices()[-1]["text"])   # the wait it stands for now
+
+    def second(self, name="builder"):
+        """A second session with a task of his and a need line in its reply, a minute later."""
+        self.ev("session.requested", name, {"cwd": TMP, "kind": "work", "role": "agent", "channel": "cli", "owner": True})
+        self.ev("session.started", name, {"session_id": "z"}, src="hook")
+        m = self.ev("message.received", None, {"to": name, "text": "make the page", "channel": "telegram", "owner": True})
+        d = self.ev("delegation.created", None, {"session": name, "for": f"m{m['seq']}", "channel": "cli", "owner": True,
+                                                  "words": "make the page"})
+        self.ev("turn.started", name, {"marker": f"m{d['seq']}"}, src="hook")
+        return self.ev("turn.result", name, {"text": "Страница готова.\nНужно от тебя: выбрать цвет кнопки",
+                                             "subtype": "success", "is_error": False}, src="host", after=60)
+
+    def test_one_message_names_all_that_wait_for_him(self):
+        self.pinged()
+        b = self.second()
+        self.run_tail()
+        self.assertEqual(f"w{b['seq']}", self.notices()[-1]["id"])
+        got = self.clock(0.7)
+        self.assertEqual(1, len(got), got)
+        one = self.notices()[-1]
+        self.assertEqual({"id": one["id"], "title": "👀 Waiting for you: 2",
+                          "text": f"1) `analyst`: {WAIT}\n2) `builder`: выбрать цвет кнопки", "push": False}, one)
+        self.assertTrue(one["id"].startswith("all"), one)
+        # his word to one of them: the other one goes on alone, in the old form
+        self.ev("message.received", None, {"to": "builder", "text": "синий", "channel": "telegram", "owner": True})
+        got = self.clock(0.5)
+        self.assertEqual(1, len(got), got)
+        self.assertEqual("analyst: " + WAIT, self.notices()[-1]["text"])
+        self.assertTrue(self.notices()[-1]["id"].endswith(".2"))   # the list counted as its repeat
+
+    def card(self, question="Запускать полный рендер ролика?"):
+        """A card of analyst to the owner (AskUserQuestion), open."""
+        self.ev("session.requested", "analyst", {"cwd": TMP, "kind": "work", "role": "agent", "channel": "cli", "owner": True})
+        self.ev("session.started", "analyst", {"session_id": "x"}, src="hook")
+        self.ev("turn.started", "analyst", {}, src="hook")
+        c = self.ev("permission.requested", "analyst", {
+            "request_id": "rq1", "tool": "AskUserQuestion", "interactive": True,
+            "input": {"questions": [{"question": question, "header": "Рендер",
+                                     "options": [{"label": "Да"}, {"label": "Нет"}]}]}}, src="host")
+        from core import owner
+        self.assertEqual(["q:analyst:rq1"], [q[0] for q in owner.questions(main.state_at(c["seq"]), c["ts"])])
+        return c
+
+    def test_an_open_card_comes_again_between_the_cores_reminders(self):
+        """The core reminds of a card at 30 minutes, 3 hours and the next morning; the plugin fills the gaps to every
+        30 minutes, never within SLACK of a reminder of the core."""
+        c = self.card()
+        self.run_tail()
+        self.assertEqual([], self.clock(0.5))   # the core's own reminder is due at 30 minutes
+        self.ev("timer.fired", "q:analyst:rq1", {"n": 1}, after=1)   # hubd writes it at since + 30 min
+        got = self.clock(2.6)
+        at = [main.datetime.datetime.strptime(t, "%a %H:%M") for t, _ in got]
+        self.assertGreaterEqual(len(got), 3, got)
+        self.assertTrue(all(b - a >= main.datetime.timedelta(minutes=30) for a, b in zip(at, at[1:])), got)
+        first = (main.datetime.datetime.fromtimestamp(c["ts"], main.datetime.timezone.utc).replace(tzinfo=None)
+                 + main.datetime.timedelta(hours=1)).strftime("%H:%M")
+        self.assertLessEqual(first, got[0][0].split()[1])   # not before 30 minutes after the core's reminder
+        self.assertEqual({"title": "👀 Waits for you: card: Запускать полный рендер ролика?",
+                          "text": "card: Запускать полный рендер ролика?", "session": "analyst", "push": False},
+                         {k: v for k, v in self.notices()[0].items() if k != "id"})
+        self.assertFalse(any(t >= "Wed 13:15" for t, _ in got), got)   # the core's second reminder at 3 hours is near
+        self.ev("permission.answered", "analyst", {"request_id": "rq1", "owner": True, "channel": "web",
+                                                   "behavior": "allow", "answers": {"q": "Да"}}, src="web")
+        self.assertEqual([], self.clock(3))
+
+    def test_a_card_and_a_wait_come_in_one_message(self):
+        self.pinged()
+        self.ev("permission.requested", "analyst", {
+            "request_id": "rq2", "tool": "AskUserQuestion", "interactive": True,
+            "input": {"questions": [{"question": "Какую музыку ставим?", "header": "Музыка",
+                                     "options": [{"label": "A"}, {"label": "B"}]}]}}, src="host")
+        self.ev("timer.fired", "q:analyst:rq2", {"n": 1}, after=1800)
+        got = self.clock(1.5)
+        both = [n for n in self.notices() if n["id"].startswith("all")]
+        self.assertTrue(both, got)
+        self.assertEqual(f"1) `analyst`: {WAIT}\n2) `analyst`: card: Какую музыку ставим?", both[0]["text"])
+
+    def test_the_session_rows_show_what_waits_for_him(self):
+        r = self.pinged()
+        self.assertEqual({"kind": "waits", "open": [{"session": "analyst", "what": WAIT, "seq": r["seq"]}]},
+                         self.posted()[-1])
+        self.ev("message.received", None, {"to": "analyst", "text": "смотрю", "channel": "telegram", "owner": True},
+                after=600)
+        self.clock(0.2)
+        self.assertEqual({"kind": "waits", "open": []}, self.posted()[-1])
+        self.assertEqual(2, len([p for p in self.posted() if p["kind"] == "waits"]))
 
 
 class Snapshot(Journal):

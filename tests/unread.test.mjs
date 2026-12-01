@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import register, { unread, presence, lateResults, LATE, LATE_MAX, STR, ROLES, makeT } from "../main.js";
+import register, { unread, presence, lateResults, waitList, WAITS_DAYS, LATE, LATE_MAX, STR, ROLES, makeT } from "../main.js";
 
 test("unread - only a result for the owner after they looked", () => {
   assert.equal(unread({ owner_reply: 10, seen: 5, unread: true }), true);
@@ -339,4 +339,60 @@ test("late results: the slot reads the channel when the snapshot names a newer p
   got.slot[1].render(root, { feeds: { "quiet-unread": 5 } }, { session: { name: "hub-core" } });
   root.children[0].children[1].on();
   assert.equal(root.hidden, true);
+});
+
+const waitsPost = (seq, open, ts = NOW - 60) =>
+  ({ id: `p${seq}`, ts, by: "plugin quiet-unread", text: JSON.stringify({ kind: "waits", open }) });
+
+test("waits: the newest list counts, a closed wait leaves, an old list is a leftover", () => {
+  const w = waitList({ now: () => NOW * 1000 });
+  w.add([waitsPost(1, [{ session: "launch", what: "Pick the cover", seq: 10 }]), post(2, "writer", null),
+    { id: "p3", ts: NOW, text: "not json" }, waitsPost(4, [{ session: "launch", what: "Pick the cover", seq: 10 },
+      { session: "writer", what: "Ok the text?", seq: 12 }, { what: "no session" }])]);
+  assert.equal(w.what("launch"), "Pick the cover");
+  assert.equal(w.what("writer"), "Ok the text?");
+  assert.equal(w.what("other"), undefined);
+  w.add([waitsPost(3, [])]);   // an older post read late changes nothing
+  assert.equal(w.what("writer"), "Ok the text?");
+  w.add([waitsPost(5, [{ session: "writer", what: "Ok the text?", seq: 12 }])]);
+  assert.equal(w.what("launch"), undefined);
+  const old = waitList({ now: () => NOW * 1000 });
+  old.add([waitsPost(1, [{ session: "launch", what: "x", seq: 1 }], NOW - WAITS_DAYS * 86400 - 1)]);
+  assert.equal(old.what("launch"), undefined);
+});
+
+test("waits: the session row gets a red mark with what it waits for, the row stays new until the wait is over", async () => {
+  const got = {}, rows = [];
+  let redraws = 0;
+  const hub = {
+    lang: "ru", addUnread: (fn) => (got.fn = fn), option: () => false, redraw: () => redraws++,
+    addSlot: (slot, it) => (got[slot] = it),
+    feed: async () => rows,
+  };
+  register(hub, { now: () => NOW * 1000, store: memory() });
+  const node = () => ({ dataset: {}, children: [], replaceChildren(...n) { this.children = n; } });
+  const root = { ...node(), hidden: false, ownerDocument: { createElement: () => node() } };
+  const row = (name) => got["sidebar.session"].render(root, { feeds: { "quiet-unread": rows.length } }, { session: { name } });
+  const long = "Выбери обложку ролика: вариант с котом или вариант с ракетой на фоне города";
+  rows.push(waitsPost(1, [{ session: "launch", what: long, seq: 10 }]));
+  row("launch");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(redraws, 1);   // the list redraws its rows: the marks come with it
+  row("launch");
+  assert.equal(root.hidden, false);
+  assert.match(root.children[0].textContent, /^ждёт тебя: Выбери обложку ролика: .*…$/);
+  assert.ok(root.children[0].textContent.length < long.length);
+  assert.equal(root.children[0].title, `ждёт тебя: ${long}`);
+  assert.equal(root.children[0].className, "qu-wait");
+  assert.equal(got.fn({ name: "launch", role: "agent", owner_reply: 3, owner_out: 5, seen: 9 }), true);
+  row("writer");
+  assert.equal(root.hidden, true);
+  assert.deepEqual(root.children, []);
+  assert.equal(got.fn({ name: "writer", role: "agent", owner_reply: 3, owner_out: 5, seen: 9 }), false);
+  rows.push(waitsPost(2, []));   // he answered: the wait is over
+  row("launch");
+  await new Promise((r) => setTimeout(r, 0));
+  row("launch");
+  assert.equal(root.hidden, true);
+  assert.equal(got.fn({ name: "launch", role: "agent", owner_reply: 3, owner_out: 5, seen: 9 }), false);
 });
