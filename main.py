@@ -93,6 +93,7 @@ ANSWERS = (b'"message.received"', b'"message.reacted"', b'"permission.answered"'
 CARDS = (b'"timer.fired","entity":"q:', b'"permission.requested"')   # a core's reminder of a card; a new card
 WANTED = (b'"turn.result"', b'"core.rejected"', b'"watch.needs_owner"') + ANSWERS + CARDS   # the journal lines parsed
 CHECKED = (b'"turn.result"', b'"watch.needs_owner"')                      # the lines checked in a child
+WAIT_DONE = re.compile(r"\bhub wait done\b([^;&|<>\n]*)")   # `hub wait done [tag or a piece of the text]` in a command
 
 
 def log(*parts):
@@ -351,6 +352,29 @@ def answered(e):
     if kind == "permission.answered" and data.get("owner"):
         return e.get("entity")
     return None
+
+
+def waits_done(e):
+    """(session, [labels]) of the `hub wait done` commands of a session's tool call e, else None. A label is the wait's tag
+    or a piece of its text, "" for no label (all of its waits). The core removes only the checks still active, so a wait
+    whose checks have all run is cancelled by this command alone, without an event of its own."""
+    data = e.get("data") or {}
+    if e.get("type") != "turn.tool" or not e.get("entity") or data.get("name") != "Bash":
+        return None
+    labels = [re.sub(r"\s+\d$", "", m[1]).strip().strip("\"'").strip().lower()   # "2" is the start of `2>&1`
+              for m in WAIT_DONE.finditer(str((data.get("input") or {}).get("command") or ""))]
+    return (e["entity"], labels) if labels else None
+
+
+def closes(nag, label):
+    """The `hub wait` kins of an open repeat that `hub wait done <label>` takes off: the one with this tag (the end of the
+    kin, as bin/hub says it), or those whose text has this piece; every one for no label."""
+    kins = [k for k in nag["kins"] if not k.startswith("need:")]
+    if not label:
+        return kins
+    if re.fullmatch(r"[0-9a-f]{4}", label):
+        return [k for k in kins if k.rsplit("-", 1)[-1] == label]
+    return kins if label in f"{nag.get('hub') or ''} {nag['what']}".lower() else []
 
 
 def _local(ts):
@@ -673,7 +697,8 @@ class Tail:
                     at, offset = offset, offset + len(line)
                     head = SEQ.match(line)
                     if head:
-                        wanted = any(w in line[:300] for w in WANTED)
+                        wanted = any(w in line[:300] for w in WANTED) or (
+                            b'"turn.tool"' in line[:150] and b"hub wait done" in line)
                         got.append((int(head[1]), json.loads(line) if wanted else None, at))
         except OSError:
             return []
@@ -692,13 +717,17 @@ class Tail:
         return self.feed(self.lines(), now)
 
     def feed(self, items, now):
-        before, last, heard = dict(self.mine), self.mine.get("seq") or 0, []
+        before, last, heard, dones = dict(self.mine), self.mine.get("seq") or 0, [], []
         for seq, e, at in items:
             if seq <= last:
                 continue   # read already (a carried part after a rotation, a reread from the start)
             who = e and answered(e)
             if who:
                 heard.append((seq, who))
+            elif e and e["type"] == "turn.tool":
+                done = waits_done(e)
+                if done:
+                    dones.append((seq, *done))
             elif e and e["type"] == "core.rejected":
                 of = (e.get("data") or {}).get("of")
                 self.pending = [p for p in self.pending if p[0]["seq"] != of]
@@ -757,7 +786,7 @@ class Tail:
                 self._post(lt, now)
                 self.mine["posted"] = (self.mine["posted"] + [pid])[-KEEP:]
                 log("posted", pid, ev.get("entity"), "->", lt["at"] or "*")
-        sent += self.nag(heard, now)
+        sent += self.nag(heard, now, dones)
         self._show(now)
         if self.dry is not None:
             return sent
@@ -790,14 +819,24 @@ class Tail:
             self._post({"kind": "waits", "open": shown}, now)
             self.mine["shown"] = shown
 
-    def nag(self, heard, now):
-        """Close the repeats he answered (heard: [(seq, session)]) or that are old; once a repeat or a look at the cards
+    def nag(self, heard, now, dones=()):
+        """Close the repeats he answered (heard: [(seq, session)]), whose `hub wait` the session took off after the ping
+        (dones: [(seq, session, [label])]) or that are old; once a repeat or a look at the cards
         is due, one round: check in a child which waits are still on and which cards are open, and send what is due in
         one notice - a single one in its own form, several as a list."""
         for _, s in heard:
             self.mine["waited"] = [k for k in self.mine["waited"] if not k.startswith(f"need:{s}:")]
         nags = {k: v for k, v in self.mine["nag"].items()
                 if now - v["at"] < FORGET and not any(s == v["session"] and seq > v["seq"] for seq, s in heard)}
+        for seq, s, labels in dones:
+            for k, v in list(nags.items()):
+                gone = {kin for label in labels for kin in closes(v, label)} if v["session"] == s and seq > v["seq"] else ()
+                if gone:   # a need line that stands too goes on without the wait
+                    left = [kin for kin in v["kins"] if kin not in gone]
+                    if left:
+                        nags[k] = {**v, "kins": left}
+                    else:
+                        del nags[k]
         self.mine["nag"] = nags
         poll = self.mine["cards"] and self.mine["cards_due"] <= now
         if self.pending or not (poll or any(v["due"] <= now for v in nags.values())):

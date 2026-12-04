@@ -669,6 +669,60 @@ class Repeat(OwnerWait):
                     {"channel": "session", "owner": False, "sender": "analyst"}, src="session", after=60)
         self.assertEqual([], self.clock(48))
 
+    def tool(self, command, after=60):
+        return self.ev("turn.tool", "analyst", {"id": f"toolu_{self.seq}", "name": "Bash", "input": {"command": command}},
+                       src="host", after=after)
+
+    def checks_run(self):
+        """Both checks of the wait ran (state done): no active check is left for `hub wait done` to remove."""
+        for n in (1, 2):
+            job = main.state_at(self.seq)["schedule"][f"analyst-wait-ab12-{n}"]
+            self.ev("schedule.due", job["id"], {"slot": job["at"]}, after=max(1.0, job["at"] - 30 - self.ts))
+        self.assertEqual({"done"}, {main.state_at(self.seq)["schedule"][f"analyst-wait-ab12-{n}"]["state"] for n in (1, 2)})
+
+    def test_wait_done_after_the_checks_ran_stops_the_pings(self):
+        """The case of 03.12: both checks of a `hub wait` had run (done), then the session ran `hub wait done 449b`; the core
+        removes only active checks, no event came, and the ping came every 30 minutes for a wait that was gone."""
+        self.pinged()
+        self.checks_run()
+        self.assertTrue(self.clock(0.7))   # it repeats while nothing took the wait off
+        self.tool("hub wait done ab12 2>&1 | tail -1; hub direction x task edit T -s Done 2>&1 | tail -1")
+        self.assertEqual([], self.clock(48))
+
+    def test_wait_done_by_a_piece_of_the_text_or_without_a_label_stops_the_pings(self):
+        for command in ('hub wait done "тестовую сцену"', "cd /x && hub wait done", "hub wait done 2>&1"):
+            self.setUp()
+            self.pinged()
+            self.checks_run()
+            self.tool(command)
+            self.assertEqual([], self.clock(2), command)
+
+    def test_wait_done_of_another_wait_does_not_stop_the_pings(self):
+        self.pinged()
+        self.checks_run()
+        self.tool("hub wait done cd34")
+        self.assertTrue(self.clock(1.2))
+        self.tool('hub wait done "что-то другое"')
+        self.assertTrue(self.clock(1.2))
+
+    def test_wait_done_of_another_session_does_not_stop_the_pings(self):
+        self.pinged()
+        self.checks_run()
+        self.ev("turn.tool", "builder", {"id": "t1", "name": "Bash", "input": {"command": "hub wait done ab12"}},
+                src="host")
+        self.assertTrue(self.clock(1.2))
+
+    def test_a_need_line_goes_on_when_its_hub_wait_is_taken_off(self):
+        self.pinged()
+        self.checks_run()
+        self.ev("turn.started", "analyst", {}, src="hook", after=60)
+        r2 = self.answer(NEED)
+        self.run_tail()
+        self.tool("hub wait done")   # the wait is off, "Нужно от тебя" still stands
+        got = self.clock(0.7)
+        self.assertEqual([f"w{r2['seq']}.1"], [i for _, i in got])
+        self.assertEqual("analyst: " + NEEDED, self.notices()[-1]["text"])
+
     def test_a_word_of_his_to_another_session_does_not_stop_them(self):
         self.pinged()
         self.ev("message.received", None, {"to": "hub", "text": "что нового?", "channel": "telegram", "owner": True},
