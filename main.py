@@ -13,7 +13,8 @@ copies in <state>/quiet-unread/snaps, hard links, free; without one the whole jo
 counted it to the owner (owner_out) but not as his reply (owner_reply), no task of his
 took it as its reply (replied_seq: the bot sends that one itself), and either a task of his on that session is `stopped`
 since at most WINDOW before it, or the session closed a task of his itself in this turn before the result (closed_early:
-the core ties no reply to a closed task), or the turn is a later one of a chain he began with his own words to this session on the
+the core ties no reply to a closed task; the turn is the one the core started at turn_ts, whoever woke it, and an interim
+reply of the task does not matter), or the turn is a later one of a chain he began with his own words to this session on the
 page (page_talk: the bot keeps such a chain on the page as his own talk, though only his direct reply is read there). The child keeps the core's state (hundreds of MB) out of this long-lived process.
 
 A result to the owner while its session waits for him pings him (waiting): a `hub wait` of that session, still on at the
@@ -143,14 +144,20 @@ def important(st, ev):
 
 
 def closed_early(tasks, name, sess, seq, ts):
-    """The owner's tasks of this session it closed itself (`hub task done`) in this turn, before its result: the core ties
-    no reply to a closed task (reply None, no replied_seq), so the bot sends the result nowhere, though it answers his
-    word (a word from Telegram to the hub, passed on to this session)."""
+    """The owner's tasks of this session it closed itself (`hub task done`) in this turn, before its result: the result
+    is his final answer, though the core ties no reply to a closed task (the bot sends it nowhere). Two shapes: the
+    session had no reply to the task yet and the turn is on his word (the marker or the chain root); or the closing came
+    after the turn began (turn_ts of the session, the start of the turn the core keeps; an insertion mid-turn does not
+    move it), whoever woke the turn (a plugin, another hub, an executor) and even if an interim reply of the task
+    went out before. A task closed in an earlier turn is not this one's."""
+    start = sess.get("turn_ts")
     return [d for d in tasks if d.get("session") == name and d.get("for") and not d.get("for_session")
-            and d.get("state") == "done" and not d.get("reply") and not d.get("replied_seq")
+            and d.get("state") == "done" and d.get("replied_seq") != seq
             and (_seq(d.get("id")) or seq) < seq and isinstance(d.get("since"), (int, float))
             and 0 <= ts - d["since"] <= WINDOW
-            and (sess.get("turn_marker") == d.get("message") or (d.get("root") and sess.get("turn_root") == d["root"]))]
+            and ((not d.get("reply") and not d.get("replied_seq")
+                  and (sess.get("turn_marker") == d.get("message") or (d.get("root") and sess.get("turn_root") == d["root"])))
+                 or (isinstance(start, (int, float)) and d["since"] >= start))]
 
 
 def late(st, ev):

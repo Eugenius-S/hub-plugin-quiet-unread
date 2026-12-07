@@ -297,6 +297,44 @@ class Replay(Journal):
         self.run_tail()
         self.assertEqual((1, 1), (len(self.spooled()), len(self.posted())))
 
+    def interim_then_plugin_turn(self):
+        """07.12: an interim result of the turn on his task went to Telegram as the task's reply (replied_seq); a later turn,
+        woken by a plugin (another hub's answer), starts."""
+        d = self.hubs_task()
+        interim = self.ev("turn.result", "analyst", {"text": "Пришлю план, когда они ответят: " + REPORT,
+                                                     "subtype": "success", "is_error": False}, src="host", after=20)
+        self.assertEqual(interim["seq"], main.state_at(interim["seq"])["delegations"][f"d{d['seq']}"].get("replied_seq"))
+        return d
+
+    def plugin_wakes(self):
+        m = self.ev("message.received", None, {"to": "analyst", "text": "answer of the other hub", "channel": "session",
+                                               "owner": False, "sender": "hub-sync-chats"}, after=300)
+        self.ev("turn.started", "analyst", {"marker": f"m{m['seq']}"}, src="hook")
+
+    def test_a_final_result_after_an_interim_reply_and_done_in_a_plugin_turn_goes_to_telegram(self):
+        d = self.interim_then_plugin_turn()
+        self.plugin_wakes()
+        self.ev("delegation.done", f"d{d['seq']}", {"channel": "session", "owner": False, "sender": "analyst"},
+                src="session", after=10)
+        final = "План готов: " + REPORT
+        r = self.ev("turn.result", "analyst", {"text": final, "subtype": "success", "is_error": False}, src="host", after=9)
+        st = main.state_at(r["seq"])
+        self.assertEqual(r["seq"], st["sessions"]["analyst"].get("owner_out"))
+        self.assertNotEqual(r["seq"], st["sessions"]["analyst"].get("owner_reply"))
+        self.assertNotEqual(r["seq"], st["delegations"][f"d{d['seq']}"].get("replied_seq"))
+        self.run_tail()
+        self.assertEqual([f"r{r['seq']}"], [s["data"]["id"] for s in self.spooled() if final in s["data"]["text"]])
+
+    def test_done_in_an_earlier_turn_leaves_the_next_result_alone(self):
+        d = self.interim_then_plugin_turn()
+        self.ev("delegation.done", f"d{d['seq']}", {"channel": "session", "owner": False, "sender": "analyst"},
+                src="session", after=10)
+        self.plugin_wakes()
+        r = self.ev("turn.result", "analyst", {"text": "Другое: " + REPORT, "subtype": "success", "is_error": False},
+                    src="host", after=9)
+        self.assertEqual(r["seq"], main.state_at(r["seq"])["sessions"]["analyst"].get("owner_out"))
+        self.assertIsNone(main.important(main.state_at(r["seq"]), r))
+
     def test_a_result_his_task_took_as_its_reply_is_left_to_the_bot(self):
         d = self.hubs_task()
         r = self.ev("turn.result", "analyst", {"text": REPORT, "subtype": "success", "is_error": False}, src="host",
