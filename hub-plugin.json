@@ -1,6 +1,8 @@
 {
   "name": "quiet-unread",
-  "icon": "icon.png",
+  "icon": "icon.svg",
+  "iconColor": 14,
+  "iconSource": "icons8:forma-regular-filled/q4XiPXIqGdTE",
   "description": "Lights up \"New\" only for results meant for you: a reply to your message or your task, or the continuation of one. A result after your task broke off, or later in a talk begun on the page, also goes to Telegram once. \"New\" stays until you are at the page after the result came: a chat open in a tab nobody looks at does not read itself, and a held result stays in the list under \"Answered you\". A session that answers on your task later, in its own chat while you talk in another, puts a plaque above the input field of the chat where you gave the task, until you have seen it. A result while the session waits for your decision or look, or one with a line \"Needs from you: …\", comes to Telegram as \"👀 Waits for you\" and, while you do not answer, again every 30 minutes of a work day (10:00-19:00) until you do; open cards are repeated between the core's own reminders, and all that is due at once comes in one message. The waiting session gets a red \"waits for you\" mark in the session list and stays new on the page until you open its chat. Service messages stay quiet; tick in settings who else lights up on any result.",
   "why": "Unread does not nag about service messages",
   "i18n": {
@@ -9,7 +11,7 @@
       "why": "Непрочитанное не дёргает по служебным сообщениям"
     }
   },
-  "version": "0.10.2",
+  "version": "0.10.3",
   "hub": "^1.10",
   "run": [
     "python3",
